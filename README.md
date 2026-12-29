@@ -1,12 +1,17 @@
 # GCP Billing Kill Switch
 
+This project deploys a billing kill switch in a host Google Cloud project. It tracks the **combined** spend of the monitor projects you select. When that shared budget is exceeded, it detaches every selected monitor project from the billing account.
+
 ## Prerequisites
 
-- A Google Cloud host project for the kill switch resources
-- One or more monitor projects linked to the same Billing Account
-- Billing Account attached to the monitor projects
-- Owner access to the host project, monitor projects, and Billing Account
+- A Google Cloud host project for the Cloud Function, Pub/Sub topic, and service accounts
+- One or more monitor projects linked to the same billing account
+- The billing account ID, in the form `000000-111111-222222`
+- Owner access to the host project, the monitor projects, and the billing account
+- `gcloud` installed and authenticated
 - Cloud Shell (recommended)
+
+Keep the host project separate from the monitor projects when possible. The host project stays billed so the kill switch remains available after the monitor projects are detached.
 
 ---
 
@@ -15,17 +20,26 @@
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/nayanbamnote/kill-switch-gcp.git
-cd kill-switch-gcp
+git clone https://github.com/nayanbamnote/kill-switch-gcp-multi-project.git
+cd kill-switch-gcp-multi-project
 ```
 
-### 2. Make the installer executable
+### 2. Authenticate and confirm access
+
+```bash
+gcloud auth login
+gcloud auth list
+```
+
+Confirm that the signed-in account can access the host project, each monitor project, and the billing account.
+
+### 3. Make the installer executable
 
 ```bash
 chmod +x install.sh
 ```
 
-### 3. Run the installer
+### 4. Run the installer
 
 ```bash
 ./install.sh
@@ -35,14 +49,12 @@ You will be prompted for:
 
 - Host Project ID
 - Billing Account ID
-- Budget Amount : 1,00,00,000
+- Budget Amount (USD)
 - Monitor Project IDs
 
-The host project is where the Cloud Function, Pub/Sub topic, and service accounts are deployed. Keep it separate from the monitor projects when possible so the kill switch stays available after billing is detached.
+Enter monitor project IDs as a comma-separated list, or one ID per line. Submit a blank line when finished. At least one monitor project is required.
 
-Monitor project IDs can be entered as a comma-separated list, or one ID per line. Submit a blank line when finished.
-
-The budget tracks the **combined** spend of the selected monitor projects only. Host project spend is excluded unless the host project is also listed as a monitor project.
+The budget tracks only the selected monitor projects. Host project spend is excluded unless the host project is also listed as a monitor project.
 
 If the host project ID is also entered as a monitor project, the installer warns you and the function detaches that host project last.
 
@@ -51,8 +63,9 @@ Example:
 ```
 Host Project ID: my-kill-switch-host
 Billing Account ID: 000000-111111-222222
-Budget Amount: 1000
+Budget Amount (USD): 1000
 Monitor Project IDs:
+  Enter comma-separated IDs, or one ID per line. Submit a blank line when finished.
 > project-a,project-b,project-c,project-d
 >
 ```
@@ -61,31 +74,46 @@ Monitor Project IDs:
 
 ## What the installer creates
 
-- Enables required Google Cloud APIs on the host project
-- Creates required Service Accounts on the host project
-- Grants IAM permissions on the host project
-- Grants Billing Administrator role on the Billing Account
-- Creates Pub/Sub Topic on the host project
-- Deploys Cloud Function (Gen2) on the host project
-- Configures Cloud Run authentication
-- Creates/Updates Pub/Sub Push Subscription
-- Creates or updates a Billing Budget filtered to the monitor projects and connected to Pub/Sub
+On the host project:
 
-The function service account uses Billing Account Administrator to read billing status and detach the monitor projects. Extra Project Billing Manager grants are not added on each monitor project.
+- Enables the required Google Cloud APIs
+- Creates the `billing-kill-switch-sa` and `kill-switch-invoker-sa` service accounts
+- Grants host-project IAM roles, including `roles/billing.projectManager` for the function service account
+- Creates the `budget-alert-topic` Pub/Sub topic
+- Deploys the `billing-kill-switch-func` Cloud Function (Gen2) in `us-central1`
+- Configures authenticated Cloud Run invocation
+- Creates or updates the `billing-kill-switch-sub` Pub/Sub push subscription
 
-When the combined monitor-project spend exceeds the budget, the Cloud Function detaches every selected monitor project from the Billing Account.
+On the billing account:
+
+- Grants `roles/billing.admin` to the function service account
+- Creates or updates the `Billing Kill Switch Budget` budget, filtered to the monitor projects and connected to the host Pub/Sub topic
+
+The function uses Billing Account Administrator to read billing status and detach the monitor projects. It does not add extra Project Billing Manager grants on each monitor project.
+
+When the combined monitor-project spend exceeds the budget, the Cloud Function detaches every selected monitor project from the billing account.
 
 ---
 
 ## Verify
 
-After completion, verify:
+After installation, confirm:
 
-- Cloud Function deployed on the host project
-- Pub/Sub Topic created
-- Pub/Sub Subscription created
-- Billing Budget created and filtered to the monitor projects
-- Authentication enabled on the function
+```bash
+gcloud config set project HOST_PROJECT_ID
+
+gcloud functions describe billing-kill-switch-func --gen2 --region=us-central1
+gcloud pubsub topics describe budget-alert-topic
+gcloud pubsub subscriptions describe billing-kill-switch-sub
+gcloud beta billing budgets list --billing-account=BILLING_ACCOUNT_ID
+```
+
+Check that:
+
+- The Cloud Function is deployed on the host project
+- The function requires authentication
+- The Pub/Sub topic and subscription exist
+- The billing budget exists and is filtered to the monitor projects
 
 ---
 
@@ -95,27 +123,36 @@ The installer is idempotent.
 
 Running it again will:
 
-- Skip existing resources
-- Update existing subscriptions
-- Redeploy the Cloud Function
-- Update the Billing Budget amount and monitor-project filters if the budget already exists
+- Skip existing service accounts, topic, and other host resources
+- Update the existing Pub/Sub subscription
+- Redeploy the Cloud Function with the current host and monitor project IDs
+- Update the billing budget amount and monitor-project filters if the budget already exists
 
+---
 
-------------
+## Recommended workflow
 
-Going forward (recommended workflow)
+Local development:
 
-Local PC (development):
-
+```bash
 git add .
-git commit -m "Added Cloud Function deployment"
+git commit -m "Describe the change"
 git push
+```
 
-Cloud Shell (testing):
+Cloud Shell testing:
 
-git reset --hard HEAD
+```bash
+git clone https://github.com/nayanbamnote/kill-switch-gcp-multi-project.git
+cd kill-switch-gcp-multi-project
+chmod +x install.sh
+./install.sh
+```
+
+If the repository is already cloned in Cloud Shell:
+
+```bash
 git pull
 chmod +x install.sh
 ./install.sh
-
-This ensures Cloud Shell is always a clean copy of your repository.
+```
