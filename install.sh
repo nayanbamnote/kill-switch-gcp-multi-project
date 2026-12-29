@@ -31,6 +31,53 @@ wait_for_service_account() {
 
 }
 
+trim() {
+    local VALUE="$1"
+    VALUE="${VALUE#"${VALUE%%[![:space:]]*}"}"
+    VALUE="${VALUE%"${VALUE##*[![:space:]]}"}"
+    printf '%s' "$VALUE"
+}
+
+contains_target_id() {
+    local NEEDLE="$1"
+    local ID
+
+    for ID in "${TARGET_IDS[@]+"${TARGET_IDS[@]}"}"; do
+        if [ "$ID" = "$NEEDLE" ]; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+add_target_id() {
+    local ID
+    ID="$(trim "$1")"
+
+    if [ -z "$ID" ]; then
+        return
+    fi
+
+    if contains_target_id "$ID"; then
+        return
+    fi
+
+    TARGET_IDS+=("$ID")
+}
+
+add_target_ids_from_input() {
+    local INPUT="$1"
+    local PART
+    local OLD_IFS="$IFS"
+
+    IFS=','
+    for PART in $INPUT; do
+        add_target_id "$PART"
+    done
+    IFS="$OLD_IFS"
+}
+
 #############################################
 # Banner
 #############################################
@@ -45,9 +92,77 @@ echo -e "${NC}"
 # Input
 #############################################
 
-read -p "Project ID: " PROJECT_ID
+read -p "Host Project ID: " HOST_PROJECT_ID
 read -p "Billing Account ID: " BILLING_ACCOUNT
 read -p "Budget Amount (USD): " BUDGET
+
+HOST_PROJECT_ID="$(trim "$HOST_PROJECT_ID")"
+BILLING_ACCOUNT="$(trim "$BILLING_ACCOUNT")"
+BUDGET="$(trim "$BUDGET")"
+
+echo "Monitor Project IDs:"
+echo "  Enter comma-separated IDs, or one ID per line. Submit a blank line when finished."
+
+TARGET_IDS=()
+
+while true; do
+    read -r -p "> " MONITOR_INPUT || true
+    MONITOR_INPUT="$(trim "$MONITOR_INPUT")"
+
+    if [ -z "$MONITOR_INPUT" ]; then
+        break
+    fi
+
+    add_target_ids_from_input "$MONITOR_INPUT"
+done
+
+#############################################
+# Validate input
+#############################################
+
+if [ -z "$HOST_PROJECT_ID" ]; then
+    echo -e "${RED}Host Project ID is required.${NC}"
+    exit 1
+fi
+
+if [ "${#TARGET_IDS[@]}" -eq 0 ]; then
+    echo -e "${RED}At least one monitor project ID is required.${NC}"
+    exit 1
+fi
+
+if ! gcloud projects describe "$HOST_PROJECT_ID" >/dev/null 2>&1; then
+    echo -e "${RED}Unable to describe host project: $HOST_PROJECT_ID${NC}"
+    exit 1
+fi
+
+for TARGET_ID in "${TARGET_IDS[@]}"; do
+    if [ -z "$TARGET_ID" ]; then
+        echo -e "${RED}Monitor project ID cannot be empty.${NC}"
+        exit 1
+    fi
+
+    if ! gcloud projects describe "$TARGET_ID" >/dev/null 2>&1; then
+        echo -e "${RED}Unable to describe monitor project: $TARGET_ID${NC}"
+        exit 1
+    fi
+done
+
+if contains_target_id "$HOST_PROJECT_ID"; then
+    echo -e "${YELLOW}Warning: host project $HOST_PROJECT_ID is also in the monitor list and will be detached last.${NC}"
+fi
+
+TARGET_PROJECT_IDS=""
+FILTER_PROJECTS=""
+
+for TARGET_ID in "${TARGET_IDS[@]}"; do
+    if [ -z "$TARGET_PROJECT_IDS" ]; then
+        TARGET_PROJECT_IDS="$TARGET_ID"
+        FILTER_PROJECTS="projects/$TARGET_ID"
+    else
+        TARGET_PROJECT_IDS="$TARGET_PROJECT_IDS,$TARGET_ID"
+        FILTER_PROJECTS="$FILTER_PROJECTS,projects/$TARGET_ID"
+    fi
+done
 
 REGION="us-central1"
 
@@ -57,9 +172,9 @@ REGION="us-central1"
 
 echo -e "${GREEN}Setting project...${NC}"
 
-gcloud config set project "$PROJECT_ID"
+gcloud config set project "$HOST_PROJECT_ID"
 
-PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" \
+PROJECT_NUMBER=$(gcloud projects describe "$HOST_PROJECT_ID" \
 --format="value(projectNumber)")
 
 echo "Project Number: $PROJECT_NUMBER"
@@ -101,7 +216,7 @@ SUBSCRIPTION="billing-kill-switch-sub"
 echo -e "${GREEN}Creating service accounts...${NC}"
 
 if ! gcloud iam service-accounts describe \
-$FUNCTION_SA@$PROJECT_ID.iam.gserviceaccount.com \
+$FUNCTION_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com \
 >/dev/null 2>&1
 then
 
@@ -111,7 +226,7 @@ gcloud iam service-accounts create $FUNCTION_SA \
 fi
 
 if ! gcloud iam service-accounts describe \
-$INVOKER_SA@$PROJECT_ID.iam.gserviceaccount.com \
+$INVOKER_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com \
 >/dev/null 2>&1
 then
 
@@ -125,10 +240,10 @@ fi
 #############################################
 
 wait_for_service_account \
-"$FUNCTION_SA@$PROJECT_ID.iam.gserviceaccount.com"
+"$FUNCTION_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com"
 
 wait_for_service_account \
-"$INVOKER_SA@$PROJECT_ID.iam.gserviceaccount.com"
+"$INVOKER_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com"
 
 #############################################
 # IAM Roles
@@ -136,12 +251,12 @@ wait_for_service_account \
 
 echo -e "${GREEN}Granting IAM roles...${NC}"
 
-gcloud projects add-iam-policy-binding $PROJECT_ID \
---member="serviceAccount:$FUNCTION_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+gcloud projects add-iam-policy-binding $HOST_PROJECT_ID \
+--member="serviceAccount:$FUNCTION_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com" \
 --role="roles/billing.projectManager"
 
-gcloud projects add-iam-policy-binding $PROJECT_ID \
---member="serviceAccount:$INVOKER_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+gcloud projects add-iam-policy-binding $HOST_PROJECT_ID \
+--member="serviceAccount:$INVOKER_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com" \
 --role="roles/run.invoker"
 
 #############################################
@@ -152,7 +267,7 @@ echo -e "${GREEN}Grant Billing Administrator...${NC}"
 
 gcloud beta billing accounts add-iam-policy-binding \
 $BILLING_ACCOUNT \
---member="serviceAccount:$FUNCTION_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+--member="serviceAccount:$FUNCTION_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com" \
 --role="roles/billing.admin"
 
 #############################################
@@ -176,7 +291,7 @@ echo -e "${GREEN}Granting Cloud Build Builder role...${NC}"
 
 BUILD_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
-gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+gcloud projects add-iam-policy-binding "$HOST_PROJECT_ID" \
 --member="serviceAccount:$BUILD_SA" \
 --role="roles/cloudbuild.builds.builder"
 
@@ -193,8 +308,8 @@ gcloud functions deploy $FUNCTION \
 --source=. \
 --entry-point=stop_billing \
 --trigger-http \
---service-account=$FUNCTION_SA@$PROJECT_ID.iam.gserviceaccount.com \
---set-env-vars=PROJECT_ID=$PROJECT_ID \
+--service-account=$FUNCTION_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com \
+--set-env-vars="^|^HOST_PROJECT_ID=$HOST_PROJECT_ID|TARGET_PROJECT_IDS=$TARGET_PROJECT_IDS" \
 --max-instances=1 \
 --no-allow-unauthenticated
 
@@ -219,7 +334,7 @@ echo -e "${GREEN}Granting Cloud Run Invoker permission...${NC}"
 
 gcloud run services add-iam-policy-binding "$FUNCTION" \
 --region="$REGION" \
---member="serviceAccount:$INVOKER_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+--member="serviceAccount:$INVOKER_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com" \
 --role="roles/run.invoker"
 
 #############################################
@@ -235,7 +350,7 @@ then
 
     gcloud pubsub subscriptions update "$SUBSCRIPTION" \
         --push-endpoint="$FUNCTION_URL" \
-        --push-auth-service-account="$INVOKER_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+        --push-auth-service-account="$INVOKER_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com" \
         --expiration-period=never
 
 else
@@ -245,7 +360,7 @@ else
     gcloud pubsub subscriptions create "$SUBSCRIPTION" \
         --topic="$TOPIC" \
         --push-endpoint="$FUNCTION_URL" \
-        --push-auth-service-account="$INVOKER_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+        --push-auth-service-account="$INVOKER_SA@$HOST_PROJECT_ID.iam.gserviceaccount.com" \
         --expiration-period=never
 
 fi
@@ -258,12 +373,20 @@ echo -e "${GREEN}Configuring Billing Budget...${NC}"
 
 BUDGET_NAME="Billing Kill Switch Budget"
 
-if gcloud beta billing budgets list \
+EXISTING_BUDGET=$(gcloud beta billing budgets list \
     --billing-account="$BILLING_ACCOUNT" \
-    --format="value(displayName)" | grep -Fxq "$BUDGET_NAME"
-then
+    --filter="displayName=\"$BUDGET_NAME\"" \
+    --format="value(name)" | head -n 1)
 
-    echo "Billing budget already exists. Skipping."
+if [ -n "$EXISTING_BUDGET" ]; then
+
+    echo "Billing budget already exists. Updating amount and project filters..."
+
+    gcloud beta billing budgets update "$EXISTING_BUDGET" \
+        --billing-account="$BILLING_ACCOUNT" \
+        --budget-amount="$BUDGET" \
+        --filter-projects="$FILTER_PROJECTS" \
+        --all-updates-rule-pubsub-topic="projects/$HOST_PROJECT_ID/topics/$TOPIC"
 
 else
 
@@ -276,7 +399,8 @@ else
         --calendar-period=year \
         --credit-types-treatment=exclude-all-credits \
         --threshold-rule=percent=1.0 \
-        --all-updates-rule-pubsub-topic="projects/$PROJECT_ID/topics/$TOPIC"
+        --filter-projects="$FILTER_PROJECTS" \
+        --all-updates-rule-pubsub-topic="projects/$HOST_PROJECT_ID/topics/$TOPIC"
 
 fi
 
@@ -291,8 +415,9 @@ echo "======================================"
 echo "Installation Complete"
 echo "======================================"
 
-echo "Project : $PROJECT_ID"
-echo "Billing : $BILLING_ACCOUNT"
-echo "Budget  : $BUDGET"
+echo "Host Project : $HOST_PROJECT_ID"
+echo "Monitor      : $TARGET_PROJECT_IDS"
+echo "Billing      : $BILLING_ACCOUNT"
+echo "Budget       : $BUDGET"
 
 echo -e "${NC}"

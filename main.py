@@ -4,8 +4,36 @@ import os
 
 from googleapiclient import discovery
 
-PROJECT_ID = os.getenv("PROJECT_ID")
-PROJECT_NAME = f"projects/{PROJECT_ID}"
+HOST_PROJECT_ID = os.getenv("HOST_PROJECT_ID")
+TARGET_PROJECT_IDS = os.getenv("TARGET_PROJECT_IDS")
+
+
+def _parse_target_project_ids(raw_ids):
+    if not raw_ids:
+        return []
+
+    project_ids = []
+    seen = set()
+
+    for part in raw_ids.split(","):
+        project_id = part.strip()
+        if not project_id or project_id in seen:
+            continue
+        seen.add(project_id)
+        project_ids.append(project_id)
+
+    return project_ids
+
+
+def _ordered_target_project_ids(project_ids, host_project_id):
+    non_host_ids = [
+        project_id for project_id in project_ids if project_id != host_project_id
+    ]
+
+    if host_project_id and host_project_id in project_ids:
+        return non_host_ids + [host_project_id]
+
+    return non_host_ids
 
 
 def stop_billing(request):
@@ -20,7 +48,8 @@ def stop_billing(request):
         print(f"No action necessary. (Current cost: {cost_amount})")
         return {"status": "no action required - current cost is lower than budget."}
 
-    if PROJECT_ID is None:
+    target_project_ids = _parse_target_project_ids(TARGET_PROJECT_IDS)
+    if not target_project_ids:
         print("No project specified with environment variable")
         return {"status": "error: No project specified with environment variable"}
 
@@ -31,15 +60,40 @@ def stop_billing(request):
     )
 
     projects = billing.projects()
+    ordered_project_ids = _ordered_target_project_ids(
+        target_project_ids, HOST_PROJECT_ID
+    )
 
-    billing_enabled = __is_billing_enabled(PROJECT_NAME, projects)
+    results = []
+    any_failed = False
+    any_action_needed = False
 
-    if billing_enabled:
-        __disable_billing_for_project(PROJECT_NAME, projects)
-        return {"status": "done"}
-    else:
-        print("Billing already disabled")
-        return {"status": "no action required - billing already disabled"}
+    for project_id in ordered_project_ids:
+        project_name = f"projects/{project_id}"
+        billing_enabled = __is_billing_enabled(project_name, projects)
+
+        if billing_enabled:
+            any_action_needed = True
+            disabled = __disable_billing_for_project(project_name, projects)
+            if disabled:
+                results.append({"project": project_id, "status": "detached"})
+            else:
+                any_failed = True
+                results.append({"project": project_id, "status": "failed"})
+        else:
+            print("Billing already disabled")
+            results.append({"project": project_id, "status": "already disabled"})
+
+    if any_failed:
+        return {"status": "completed with errors", "projects": results}
+
+    if not any_action_needed:
+        return {
+            "status": "no action required - billing already disabled",
+            "projects": results,
+        }
+
+    return {"status": "done", "projects": results}
 
 
 def __is_billing_enabled(project_name, projects):
@@ -65,10 +119,13 @@ def __disable_billing_for_project(project_name, projects):
     """
     Disable billing for a project by removing its billing account
     @param {string} project_name Name of project disable billing on
+    @return {bool} Whether billing was disabled successfully
     """
     body = {"billingAccountName": ""}  # Disable billing
     try:
         res = projects.updateBillingInfo(name=project_name, body=body).execute()
         print(f"Billing disabled: {json.dumps(res)}")
+        return True
     except Exception:
         print("Failed to disable billing, possibly check permissions")
+        return False
